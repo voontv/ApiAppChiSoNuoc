@@ -87,16 +87,20 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
     private readonly ReadMeterDbContext _context;
     private readonly BillingDbContext _billing;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<ReadMeterBusinesses> _logger;
+    private readonly ReadMeter.Api.Services.MeterReadingFileLog _meterReadingLog;
     private static readonly JsonSerializerOptions LegacyJsonOptions = new()
     {
         PropertyNamingPolicy = new LegacyUpperSnakeCaseNamingPolicy()
     };
 
-    public ReadMeterBusinesses(ReadMeterDbContext context, BillingDbContext billing, IHttpClientFactory httpClientFactory)
+    public ReadMeterBusinesses(ReadMeterDbContext context, BillingDbContext billing, IHttpClientFactory httpClientFactory, ILogger<ReadMeterBusinesses> logger, ReadMeter.Api.Services.MeterReadingFileLog meterReadingLog)
     {
         _context = context;
         _billing = billing;
         _httpClientFactory = httpClientFactory;
+        _logger = logger;
+        _meterReadingLog = meterReadingLog;
     }
 
     private static ContentResult JsonObject(object value) => new()
@@ -488,6 +492,89 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
         return JsonObject(new[] { new { ROOT = affectedRows == 0 ? "16- Dữ liệu không tìm thấy." : "00- OK" } });
     }
 
+    private async Task<ContentResult> SaveMeterReadingWithLogsAsync(
+        string method, string? id, string? status, string? rollover, string? readingType,
+        string? readingDate, string? currentReading, string? actualUsage, string? totalUsage,
+        string? accumulatedReading, string? lowUsage, string? noteCode, string? note,
+        string? location, string? customerCode, string? bookCode, string? month,
+        string? branch, string? meterReader, CancellationToken cancellationToken,
+        bool ignoreBranchFilter = false)
+    {
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var query = MeterReadingQuery(id, customerCode, bookCode, month,
+                ignoreBranchFilter ? null : branch, meterReader);
+            var metadata = await query.AsNoTracking()
+                .Select(x => new { x.MaKhachHang, x.Thang, x.MaChiNhanh })
+                .FirstOrDefaultAsync(cancellationToken);
+            if (metadata is null)
+            {
+                const string missing = "16- Dữ liệu không tìm thấy.";
+                await TryLogMeterReadingErrorAsync(method, id, meterReader, branch, missing, timer);
+                return JsonObject(new[] { new { ROOT = missing } });
+            }
+            branch = metadata.MaChiNhanh;
+            var affectedRows = await SaveMeterReadingCore(
+                id, status, rollover, readingType, readingDate, currentReading, actualUsage,
+                totalUsage, accumulatedReading, lowUsage, noteCode, note, location,
+                customerCode, bookCode, month, ignoreBranchFilter ? null : branch, meterReader, cancellationToken);
+            if (affectedRows == 0)
+            {
+                const string missing = "16- Dữ liệu không tìm thấy.";
+                await TryLogMeterReadingErrorAsync(method, id, meterReader, branch, missing, timer);
+                return JsonObject(new[] { new { ROOT = missing } });
+            }
+
+            // ExecuteUpdateAsync has completed its implicit transaction before file logging.
+            await _meterReadingLog.WriteAsync(new string?[]
+            {
+                id, metadata.MaKhachHang, status, rollover, readingType, readingDate,
+                currentReading, actualUsage, totalUsage, accumulatedReading, lowUsage,
+                noteCode, note, location?.Replace("|", ":"), meterReader, "", metadata.Thang,
+                DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture),
+                branch, ((int)timer.Elapsed.TotalSeconds).ToString(CultureInfo.InvariantCulture)
+            });
+            await ForwardMeterReadingNoteIfNeededAsync(
+                id, metadata.MaKhachHang, noteCode, note, branch, meterReader, cancellationToken);
+            return JsonObject(new[] { new { ROOT = "00- OK" } });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Meter reading failed in {Method} for {MeterId}", method, id);
+            await TryLogMeterReadingErrorAsync(method, id, meterReader, branch, ex.Message, timer);
+            throw; // Preserve the API's existing exception handling and response contract.
+        }
+    }
+
+    private async Task TryLogMeterReadingErrorAsync(
+        string method, string? id, string? meterReader, string? branch, string message, Stopwatch timer)
+    {
+        try
+        {
+            var description = $"(id {id}) {message}";
+            if (description.Length > 140) description = description[..140];
+            await log_trace(meterReader, branch, description, method, "",
+                (int)timer.Elapsed.TotalSeconds, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not write database reading log for {MeterId}", id);
+        }
+    }
+
+    private IQueryable<AppDhChiSo> MeterReadingQuery(
+        string? id, string? customerCode, string? bookCode, string? month,
+        string? branch, string? meterReader)
+    {
+        var query = _context.AppDhChiSos.Where(x => x.IdDcs == id && x.MaBienDoc == meterReader);
+        if (!string.IsNullOrWhiteSpace(customerCode)) query = query.Where(x => x.MaKhachHang == customerCode);
+        if (!string.IsNullOrWhiteSpace(bookCode)) query = query.Where(x => x.MaSoDoc == bookCode);
+        if (!string.IsNullOrWhiteSpace(month)) query = query.Where(x => x.Thang == month);
+        if (!string.IsNullOrWhiteSpace(branch)) query = query.Where(x => x.MaChiNhanh == branch);
+        return query;
+    }
+
     private async Task<int> SaveMeterReadingCore(
         string? id, string? status, string? rollover, string? readingType, string? readingDate,
         string? currentReading, string? actualUsage, string? totalUsage, string? accumulatedReading,
@@ -505,59 +592,28 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
             ? date
             : DateTime.Now;
 
-        var sql = new StringBuilder("""
-            UPDATE APP_DH_CHI_SO
-            SET MA_TINH_TRANG_DH = :status,
-                QUA_VONG = :rollover,
-                LOAI_CHI_SO = :readingType,
-                NGAY_DOC_CS = :readingDate,
-                CHI_SO_MOI = :currentReading,
-                SAN_LUONG_TT = :actualUsage,
-                TONG_SL = :totalUsage,
-                CONG_CHI_SO = :accumulatedReading,
-                SAN_LUONG_DUNG_IT = :lowUsage,
-                MA_GHI_CHU = :noteCode,
-                GHI_CHU = :note,
-                VI_TRI_DOC_CU = VI_TRI_DOC,
-                VI_TRI_DOC = :location,
-                NGAY_DOC_TUNG_DH = SYSDATE,
-                LOG_USER = :meterReader
-            WHERE ID_DCS = :id
-              AND MA_BIEN_DOC = :meterReader
-            """);
-
-        var parameters = new List<OracleParameter>
-        {
-            Param("status", status),
-            Param("rollover", rollover),
-            Param("readingType", readingType),
-            Param("readingDate", parsedReadingDate),
-            Param("currentReading", FastNumber(currentReading)),
-            Param("actualUsage", FastNumber(actualUsage)),
-            Param("totalUsage", FastNumber(totalUsage)),
-            Param("accumulatedReading", FastNumber(accumulatedReading)),
-            Param("lowUsage", FastNumber(lowUsage)),
-            Param("noteCode", noteCode),
-            NParam("note", note),
-            Param("location", location),
-            Param("meterReader", meterReader),
-            Param("id", id)
-        };
-
-        static void AddOptionalFilter(StringBuilder sql, List<OracleParameter> parameters, string column, string name, string? value)
-        {
-            if (string.IsNullOrWhiteSpace(value)) return;
-            sql.AppendLine($"  AND {column} = :{name}");
-            parameters.Add(Param(name, value));
-        }
-
-        AddOptionalFilter(sql, parameters, "MA_KHACH_HANG", "customerCode", customerCode);
-        AddOptionalFilter(sql, parameters, "MA_SO_DOC", "bookCode", bookCode);
-        AddOptionalFilter(sql, parameters, "THANG", "month", month);
-        AddOptionalFilter(sql, parameters, "MA_CHI_NHANH", "branch", branch);
-
-        return await ExecuteNonQueryAsync(sql.ToString(), parameters, cancellationToken);
-
+        var currentReadingValue = FastNumber(currentReading);
+        var actualUsageValue = FastNumber(actualUsage);
+        var totalUsageValue = FastNumber(totalUsage);
+        var accumulatedReadingValue = FastNumber(accumulatedReading);
+        var lowUsageValue = FastNumber(lowUsage);
+        return await MeterReadingQuery(id, customerCode, bookCode, month, branch, meterReader)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.MaTinhTrangDh, status)
+                .SetProperty(x => x.QuaVong, rollover)
+                .SetProperty(x => x.LoaiChiSo, readingType)
+                .SetProperty(x => x.NgayDocCs, parsedReadingDate)
+                .SetProperty(x => x.ChiSoMoi, currentReadingValue)
+                .SetProperty(x => x.SanLuongTt, actualUsageValue)
+                .SetProperty(x => x.TongSl, totalUsageValue)
+                .SetProperty(x => x.CongChiSo, accumulatedReadingValue)
+                .SetProperty(x => x.SanLuongDungIt, lowUsageValue)
+                .SetProperty(x => x.MaGhiChu, noteCode)
+                .SetProperty(x => x.GhiChu, note)
+                .SetProperty(x => x.ViTriDocCu, x => x.ViTriDoc)
+                .SetProperty(x => x.ViTriDoc, location)
+                .SetProperty(x => x.NgayDocTungDh, DateTime.Now)
+                .SetProperty(x => x.LogUser, meterReader), cancellationToken);
     }
 
     private async Task CreateWebCustomerRequestAsync(
@@ -1051,18 +1107,10 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
 
     public async Task<ContentResult> P_041_NHAP_XUAT_CS_LE_ONLINE(string? ID_DONG_HO, string? MA_TINH_TRANG_DH, string? QUA_VONG, string? LOAI_CHI_SO, string? NGAY_DOC_CS, string? CHI_SO_MOI, string? SAN_LUONG_TT, string? TONG_SL, string? CONG_CHI_SO, string? SAN_LUONG_DUNG_IT, string? MA_GHI_CHU, string? GHI_CHU, string? VI_TRI_DOC, string? MA_BIEN_DOC, string? SO_IMEI, string? PASSWORD_K, CancellationToken cancellationToken)
     {
-        var affectedRows = await SaveMeterReadingCore(
-            ID_DONG_HO, MA_TINH_TRANG_DH, QUA_VONG, LOAI_CHI_SO, NGAY_DOC_CS, CHI_SO_MOI,
-            SAN_LUONG_TT, TONG_SL, CONG_CHI_SO, SAN_LUONG_DUNG_IT, MA_GHI_CHU, GHI_CHU,
-            VI_TRI_DOC, null, null, null, null, MA_BIEN_DOC, cancellationToken);
-
-        if (affectedRows == 0)
-            return JsonObject(new[] { new { ROOT = "16- Dữ liệu không tìm thấy." } });
-
-        await ForwardMeterReadingNoteIfNeededAsync(
-            ID_DONG_HO, null, MA_GHI_CHU, GHI_CHU, null, MA_BIEN_DOC, cancellationToken);
-
-        return JsonObject(new[] { new { ROOT = "00- OK" } });
+        return await SaveMeterReadingWithLogsAsync(
+            nameof(P_041_NHAP_XUAT_CS_LE_ONLINE), ID_DONG_HO, MA_TINH_TRANG_DH, QUA_VONG, LOAI_CHI_SO,
+            NGAY_DOC_CS, CHI_SO_MOI, SAN_LUONG_TT, TONG_SL, CONG_CHI_SO, SAN_LUONG_DUNG_IT,
+            MA_GHI_CHU, GHI_CHU, VI_TRI_DOC, null, null, null, null, MA_BIEN_DOC, cancellationToken);
     }
 
     public async Task<ContentResult> P_045_CANH_BAO_SAN_LUONG_LON(
@@ -1276,20 +1324,15 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
 
     public async Task<ContentResult> P_041_NHAP_XUAT_CS_LE_ONLINE_SUB(string? ID_DONG_HO, string? MA_TINH_TRANG_DH, string? QUA_VONG, string? LOAI_CHI_SO, string? NGAY_DOC_CS, string? CHI_SO_MOI, string? SAN_LUONG_TT, string? TONG_SL, string? CONG_CHI_SO, string? SAN_LUONG_DUNG_IT, string? MA_GHI_CHU, string? GHI_CHU, string? VI_TRI_DOC, string? MA_KHACH_HANG, string? MA_SO_DOC, string? THANG, string? MA_XI_NGHIEP, string? MA_BIEN_DOC, string? SO_IMEI, string? PASSWORD_K, CancellationToken cancellationToken)
     {
-        var affectedRows = await SaveMeterReadingCore(
-            ID_DONG_HO, MA_TINH_TRANG_DH, QUA_VONG, LOAI_CHI_SO, NGAY_DOC_CS, CHI_SO_MOI,
-            SAN_LUONG_TT, TONG_SL, CONG_CHI_SO, SAN_LUONG_DUNG_IT, MA_GHI_CHU, GHI_CHU,
-            VI_TRI_DOC, MA_KHACH_HANG, MA_SO_DOC, THANG, MA_XI_NGHIEP, MA_BIEN_DOC,
-            cancellationToken);
-
-        if (affectedRows == 0)
-            return JsonObject(new[] { new { ROOT = "16- Dữ liệu không tìm thấy." } });
-
-        await ForwardMeterReadingNoteIfNeededAsync(
-            ID_DONG_HO, MA_KHACH_HANG, MA_GHI_CHU, GHI_CHU, MA_XI_NGHIEP, MA_BIEN_DOC,
-            cancellationToken);
-
-        return JsonObject(new[] { new { ROOT = "00- OK" } });
+        // 11/12/2026: Bổ sung/đọc vét bỏ lọc xí nghiệp do sáp nhập, biên đọc có thể có hai mã.
+        // Khác VB gold: vẫn kiểm tra ID, khách hàng, sổ, tháng và biên đọc.
+        // Giữ MA_XI_NGHIEP trong request; log và xử lý ghi chú dùng đơn vị thực tế từ DB.
+        // Cần trao đổi lại điều kiện này khi dữ liệu đơn vị sau sáp nhập đã thống nhất.
+        return await SaveMeterReadingWithLogsAsync(
+            nameof(P_041_NHAP_XUAT_CS_LE_ONLINE_SUB), ID_DONG_HO, MA_TINH_TRANG_DH, QUA_VONG, LOAI_CHI_SO,
+            NGAY_DOC_CS, CHI_SO_MOI, SAN_LUONG_TT, TONG_SL, CONG_CHI_SO, SAN_LUONG_DUNG_IT,
+            MA_GHI_CHU, GHI_CHU, VI_TRI_DOC, MA_KHACH_HANG, MA_SO_DOC, THANG, MA_XI_NGHIEP, MA_BIEN_DOC,
+            cancellationToken, ignoreBranchFilter: true);
     }
 
     public async Task<ContentResult> P_051_KIEM_TRA_BAN_GIAO_SD(string? MA_SO_DOC, string? MA_BIEN_DOC, string? MA_XI_NGHIEP, string? THANG, string? SO_IMEI, string? PASSWORD_K, CancellationToken cancellationToken)
@@ -2326,12 +2369,20 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
     }
     public async Task<ContentResult> P_82_LAY_TT_HOA_DON(string? MA_KHACH_HANG, string? MA_BIEN_DOC, string? SO_IMEI, string? PASSWORD_K, CancellationToken cancellationToken)
     {
-        var fromDate = DateTime.Today.AddDays(-150);
+        if (!string.IsNullOrEmpty(MA_KHACH_HANG) && MA_KHACH_HANG.Length != 9)
+            return JsonObject(new[] { new { ROOT = $"15- Độ dài dữ liệu không hợp lệ (MKH: {MA_KHACH_HANG})" } });
+
+        // Legacy get_SysDate uses Oracle's clock, with both bounds at midnight.
+        var databaseDate = await QueryRowsAsync("SELECT TRUNC(SYSDATE) TODAY FROM DUAL",
+            Array.Empty<OracleParameter>(), cancellationToken);
+        var toDate = (DateTime)databaseDate[0]["TODAY"]!;
+        var fromDate = toDate.AddDays(-150);
         var rows = await (
             from invoice in _context.CongNos.AsNoTracking()
             join unit in _context.LogBankDonVis.AsNoTracking() on invoice.MaDonVi equals unit.Ma into units
             from unit in units.DefaultIfEmpty()
-            where invoice.MaKhachHang == MA_KHACH_HANG && invoice.NgayHdPhatHanh >= fromDate
+            where invoice.MaKhachHang == MA_KHACH_HANG
+                  && invoice.NgayHdPhatHanh >= fromDate && invoice.NgayHdPhatHanh <= toDate
             orderby invoice.SoHoaDon
             select new { invoice, UNIT_NAME = unit.TenSub })
             .ToListAsync(cancellationToken);
@@ -2339,20 +2390,37 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
             return JsonObject(new[] { new { ROOT = "16- Dữ liệu không tìm thấy. Vui lòng kiểm tra lại!" } });
         return JsonObject(rows.Select(x =>
         {
-            var paid = Math.Max(x.invoice.TongThanhToan ?? 0, x.invoice.TongThanhToanBill ?? 0);
+            // Keep the legacy date-dependent payment selection, not an unconditional Max.
+            decimal paid = 0;
+            DateTime? paymentDate = null;
+            if (x.invoice.NgayThanhToan.HasValue)
+            {
+                paymentDate = x.invoice.NgayThanhToan;
+                paid = x.invoice.TongThanhToan ?? 0;
+                if (x.invoice.TongThanhToanBill > paid)
+                    paid = x.invoice.TongThanhToanBill.Value;
+            }
+            else if (x.invoice.NgayThanhToanBill.HasValue)
+            {
+                paymentDate = x.invoice.NgayThanhToanBill;
+                paid = x.invoice.TongThanhToanBill ?? 0;
+            }
             var status = x.invoice.TrangThai?.ToString();
             return new
             {
-                ROOT = "00- OK", x.invoice.SoHoaDon, NGAY_PHAT_HANH_HD = x.invoice.NgayHdPhatHanh,
+                ROOT = "00- OK", x.invoice.SoHoaDon, NGAY_PHAT_HANH_HD = FormatDmy(x.invoice.NgayHdPhatHanh),
                 THANG_HD = x.invoice.Thang, TONG_SAN_LUONG = x.invoice.TongSl, x.invoice.TongTien,
-                NGAY_THANH_TOAN = x.invoice.NgayThanhToan ?? x.invoice.NgayThanhToanBill,
+                NGAY_THANH_TOAN = FormatDmy(paymentDate),
                 TONG_THANH_TOAN = paid, x.invoice.TongTienGiamTru,
                 HINH_THUC_TT = status == "2" ? "" : x.invoice.HinhThucTtBill switch { "C" => "Tiền mặt", "B" => "Ủy nhiệm thu", "A" => "Chuyển khoản", "S" => "Khấu trừ nội bộ", _ => x.invoice.HinhThucTtBill },
-                NOI_THANH_TOAN = x.UNIT_NAME, x.invoice.SeriHoaDon,
+                NOI_THANH_TOAN = x.UNIT_NAME ?? string.Empty, x.invoice.SeriHoaDon,
                 TRANG_THAI_HD = status switch { "0" => "Chưa phát hành", "1" => "Phát hành", "2" or "3" => "Hủy hóa đơn", "4" => "Trả dần", _ => "" },
                 LOAI_HOA_DON = x.invoice.LoaiHoaDon?.ToString() switch { "1" => "Định kỳ", "2" => "Tài chính", "3" => "Truy thu", "4" => "Điều chỉnh tăng", "5" => "Điều chỉnh giảm", _ => "" },
                 NGAY_HUY_HD = x.invoice.NgayHdHuy,
-                TINH_TRANG_NO = status == "2" ? "Hủy hóa đơn" : paid == x.invoice.TongTien ? "Hết nợ" : paid == 0 ? "Đang nợ" : "Thu một phần",
+                TINH_TRANG_NO = status == "2" ? "Hủy hóa đơn"
+                    : status is "1" or "4"
+                        ? paid == x.invoice.TongTien ? "Hết nợ" : paid == 0 ? "Đang nợ" : "Thu một phần"
+                        : string.Empty,
                 GHI_CHU = x.invoice.DienGiai
             };
         }));
@@ -2414,11 +2482,16 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
 
     public async Task<ContentResult> P_88_LAY_TT_CAT_MO_NUOC(string? MA_KHACH_HANG, string? MA_BIEN_DOC, string? SO_IMEI, string? PASSWORD_K, CancellationToken cancellationToken)
     {
+        var timer = Stopwatch.StartNew();
         var customerCode = (MA_KHACH_HANG ?? string.Empty).PadLeft(9, '0');
         var catMoNuocRows = await _billing.Aereport
             .AsNoTracking()
+            .TagWith("P_88_LAY_TT_CAT_MO_NUOC")
             .Where(x => x.CUSTID == customerCode)
-            .OrderByDescending(x => x.ERPTID)
+            // Sort by the date returned to the client; undated reports go last.
+            .OrderBy(x => x.DATECREATE == null ? 1 : 0)
+            .ThenByDescending(x => x.DATECREATE)
+            .ThenByDescending(x => x.ERPTID)
             .Select(x => new
             {
                 x.ERPTTYPE,
@@ -2434,6 +2507,7 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
             })
             .ToListAsync(cancellationToken);
 
+        var queryElapsedMs = timer.ElapsedMilliseconds;
         object[] response = catMoNuocRows.Count == 0
             ? new object[] { new { ROOT = "16- Dữ liệu không tìm thấy. Vui lòng kiểm tra lại!" } }
             : catMoNuocRows.Select(x => new
@@ -2455,7 +2529,11 @@ public sealed class ReadMeterBusinesses : ControllerBase, IReadMeterBusinesses
                 GHI_CHU = (x.GHI_CHU_1 ?? string.Empty) + " " + (x.GHI_CHU_2 ?? string.Empty)
             }).Cast<object>().ToArray();
 
-        return JsonObject(response);
+        var result = JsonObject(response);
+        _logger.LogInformation(
+            "P_88_LAY_TT_CAT_MO_NUOC QueryMs={QueryMs} TransformAndSerializeMs={TransformAndSerializeMs} Rows={Rows} TotalMs={TotalMs}",
+            queryElapsedMs, timer.ElapsedMilliseconds - queryElapsedMs, catMoNuocRows.Count, timer.ElapsedMilliseconds);
+        return result;
 
     }
 
